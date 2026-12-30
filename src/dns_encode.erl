@@ -171,28 +171,24 @@ encode_message_default(
             %% AccB includes the question section, so subtract it from SpaceLeft0:
             %% SpaceLeft1 would subtract the question bytes a second time
             BodySize = byte_size(AccB) - ?HEADER_SIZE,
-            {Acc2, Ad0} = append_optrr(AccB, Additional),
-            OptRRBinSize = byte_size(Acc2) - byte_size(AccB),
-            case SpaceLeft0 + PreservedOptRRBinSize - BodySize of
-                SpaceLeft2 when SpaceLeft2 < OptRRBinSize ->
-                    %% The body fits beside the minimal OPT RR but not the full one, which
-                    %% RFC6891§7 requires in the reply: truncate rather than drop it
-                    encode_message_d_truncated(Msg0, QC, AccQ, Additional, MaxSize);
-                SpaceLeft2 ->
-                    SpaceLeft3 = SpaceLeft2 - OptRRBinSize,
-                    OptC =
-                        case OptRRBinSize of
-                            0 -> 0;
-                            _ -> 1
-                        end,
-                    case encode_message_d_opt(byte_size(Acc2), SpaceLeft3, CompMap2, Ad0, Acc2) of
-                        false ->
+            SpaceLeft2 = SpaceLeft0 + PreservedOptRRBinSize - BodySize,
+            Ordered = optrr_last(Additional),
+            case encode_message_d_opt(byte_size(AccB), SpaceLeft2, CompMap2, Ordered, AccB) of
+                false ->
+                    %% The additional records don't all fit: only the OPT RR stays
+                    {OptC, OptRRBin} = ensure_optrr(Additional, full),
+                    case byte_size(OptRRBin) =< SpaceLeft2 of
+                        true ->
                             Head = build_header(Msg0, false, QC, ANC, AUC, OptC),
-                            finish_message(Head, Acc2);
-                        AccAd ->
-                            %% Everything fit, so the accumulator already starts with WholeHead
-                            AccAd
-                    end
+                            finish_message(Head, <<AccB/binary, OptRRBin/binary>>);
+                        false ->
+                            %% The body fits beside the minimal OPT RR but not the full one, which
+                            %% RFC6891§7 requires in the reply: truncate rather than drop it
+                            encode_message_d_truncated(Msg0, QC, AccQ, Additional, MaxSize)
+                    end;
+                AccAd ->
+                    %% Everything fit, so the accumulator already starts with WholeHead
+                    AccAd
             end
     end.
 
@@ -284,16 +280,31 @@ encode_message_d_opt(Pos, SpaceLeft, CompMap, Recs, Acc) ->
         {_, _, _} -> false
     end.
 
--spec append_optrr(binary(), dns:additional()) -> {binary(), dns:additional()}.
-append_optrr(Acc, [#dns_optrr{} = OptRR | Rest]) ->
-    {encode_optrr(Acc, OptRR), Rest};
-append_optrr(Acc, []) ->
-    {Acc, []};
-append_optrr(Acc, [RR | Rest]) ->
-    case take_optrr(Rest, [RR]) of
-        {undefined, Additional} -> {Acc, Additional};
-        {OptRR, Additional} -> {encode_optrr(Acc, OptRR), Additional}
+%% With the OPT RR after the other records, a proxy can edit it without moving a name that a
+%% compression pointer refers to.
+-spec optrr_last(dns:additional()) -> dns:additional().
+optrr_last([]) ->
+    [];
+optrr_last([_] = Additional) ->
+    Additional;
+optrr_last([#dns_optrr{} = OptRR | Rest]) ->
+    insert_optrr(OptRR, Rest);
+optrr_last(Additional) ->
+    case lists:keytake(dns_optrr, 1, Additional) of
+        {value, OptRR, Rest} -> insert_optrr(OptRR, Rest);
+        false -> Additional
     end.
+
+%% RFC2845§3.2, RFC2931§3: a transaction signature comes after every other record.
+-spec insert_optrr(dns:optrr(), dns:additional()) -> dns:additional().
+insert_optrr(OptRR, []) ->
+    [OptRR];
+insert_optrr(OptRR, [#dns_rr{type = Type} | _] = Signature) when
+    Type =:= ?DNS_TYPE_TSIG; Type =:= ?DNS_TYPE_SIG
+->
+    [OptRR | Signature];
+insert_optrr(OptRR, [RR | Rest]) ->
+    [RR | insert_optrr(OptRR, Rest)].
 
 %% RFC6891§6.1.1: the OPT RR "MAY be placed anywhere within the additional data section",
 %% RFC6891§6.1.1: an OPT RR "MUST be the only OPT RR in that message"; the
@@ -313,13 +324,6 @@ assert_no_optrr([]) -> ok.
 find_optrr([#dns_optrr{} = OptRR | _]) -> OptRR;
 find_optrr([_ | Rest]) -> find_optrr(Rest);
 find_optrr([]) -> undefined.
-
-%% Lifts the OPT out, keeping the order of the records around it.
--spec take_optrr(dns:additional(), [dns:optrr() | dns:rr(), ...]) ->
-    {dns:optrr() | undefined, dns:additional()}.
-take_optrr([#dns_optrr{} = OptRR | Rest], Acc) -> {OptRR, lists:reverse(Acc, Rest)};
-take_optrr([RR | Rest], Acc) -> take_optrr(Rest, [RR | Acc]);
-take_optrr([], Acc) -> {undefined, lists:reverse(Acc)}.
 
 -spec encode_message_axfr(dns:message(), number()) -> binary() | {binary(), dns:message()}.
 encode_message_axfr(#dns_message{} = Msg, MaxSize) ->
