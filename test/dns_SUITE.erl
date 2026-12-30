@@ -2029,8 +2029,8 @@ optrr_honoured_anywhere_in_additional(_) ->
     Small = #dns_optrr{udp_payload_size = 0},
     ?assert(byte_size(Encode([ARR, Small], #{})) =< 512),
 
-    %% The OPT is emitted first, which the placement flexibility allows, and a
-    %% trailing TSIG stays last as RFC2845§3.2 requires
+    %% The OPT is emitted after the other records, and a transaction signature
+    %% stays last as RFC2845§3.2 and RFC2931§3 require
     TSIG = #dns_rr{
         name = <<"key.name">>,
         type = ?DNS_TYPE_TSIG,
@@ -2046,6 +2046,23 @@ optrr_honoured_anywhere_in_additional(_) ->
             other = <<>>
         }
     },
+    SIG0 = #dns_rr{
+        name = <<".">>,
+        type = ?DNS_TYPE_SIG,
+        class = ?DNS_CLASS_ANY,
+        ttl = 0,
+        data = #dns_rrdata_sig{
+            type_covered = 0,
+            alg = 13,
+            labels = 0,
+            original_ttl = 0,
+            expiration = 1,
+            inception = 0,
+            keytag = 1,
+            signers_name = <<"key.name">>,
+            signature = <<0:512>>
+        }
+    },
     Roomy = #{max_size => 65535},
     Shape = fun(Additional) ->
         #dns_message{additional = Ad} = dns:decode_message(Encode(Additional, Roomy)),
@@ -2053,15 +2070,31 @@ optrr_honoured_anywhere_in_additional(_) ->
             case R of
                 #dns_optrr{} -> opt;
                 #dns_rr{type = ?DNS_TYPE_TSIG} -> tsig;
+                #dns_rr{type = ?DNS_TYPE_SIG} -> sig0;
                 #dns_rr{} -> rr
             end
          || R <- Ad
         ]
     end,
-    ?assertEqual([opt, rr], Shape([ARR, Opt])),
-    ?assertEqual([opt, rr], Shape([Opt, ARR])),
-    ?assertEqual([opt, rr, tsig], Shape([ARR, Opt, TSIG])),
-    ?assertEqual([opt, rr, tsig], Shape([Opt, ARR, TSIG])),
+    ?assertEqual([rr, opt], Shape([ARR, Opt])),
+    ?assertEqual([rr, opt], Shape([Opt, ARR])),
+    ?assertEqual([rr, rr, opt], Shape([ARR, Opt, ARR])),
+    ?assertEqual([rr, opt, tsig], Shape([ARR, Opt, TSIG])),
+    ?assertEqual([rr, opt, tsig], Shape([Opt, ARR, TSIG])),
+    ?assertEqual([opt, tsig], Shape([Opt, TSIG])),
+    ?assertEqual([rr, opt, sig0], Shape([Opt, ARR, SIG0])),
+    %% The encoder's own TSIG goes after the OPT too
+    #dns_message{additional = Signed} = dns:decode_message(
+        element(
+            1,
+            dns:encode_message(Msg([Opt, ARR]), Roomy#{
+                tsig => #{name => <<"key.name">>, alg => <<"hmac-sha256">>, secret => <<"secret">>}
+            })
+        )
+    ),
+    ?assertMatch(
+        [#dns_rr{type = ?DNS_TYPE_A}, #dns_optrr{}, #dns_rr{type = ?DNS_TYPE_TSIG}], Signed
+    ),
     %% Without an OPT nothing is reordered, and no space is reserved
     ?assertEqual([rr, tsig], Shape([ARR, TSIG])),
     ?assertNot(HasOpt(Encode([ARR], #{max_size => 512}))).
